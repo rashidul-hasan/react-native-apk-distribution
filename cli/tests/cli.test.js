@@ -9,6 +9,7 @@ import {
   ensureApkNamedForProject,
   findReleaseApk,
   parseArgs,
+  promptYesNo,
   readProjectPackageJson,
 } from '../src/index.js';
 
@@ -77,9 +78,49 @@ describe('rn-apk-publish CLI helpers', () => {
   });
 
   it('parses CLI flags', () => {
-    const parsed = parseArgs(['--skip-build', '--apk', './dist/app.apk', '-m', 'Fix login']);
+    const parsed = parseArgs([
+      '--skip-build',
+      '--prebuild',
+      '--apk',
+      './dist/app.apk',
+      '-m',
+      'Fix login',
+    ]);
     assert.equal(parsed.skipBuild, true);
+    assert.equal(parsed.prebuild, true);
     assert.equal(parsed.apkPath, './dist/app.apk');
     assert.equal(parsed.notes, 'Fix login');
+  });
+
+  it('detects Expo dependency in package.json and handles yes/no prompt', async () => {
+    const bareDir = path.join(tmpDir, 'bare-rn');
+    fs.mkdirSync(bareDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bareDir, 'package.json'),
+      JSON.stringify({ name: 'bare-app', dependencies: { 'react-native': '0.80.0' } })
+    );
+    assert.equal(readProjectPackageJson(bareDir).isExpo, false);
+
+    const expoDir = path.join(tmpDir, 'expo-rn');
+    fs.mkdirSync(expoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(expoDir, 'package.json'),
+      JSON.stringify({ name: 'expo-app', dependencies: { expo: '~58.0.0' } })
+    );
+    assert.equal(readProjectPackageJson(expoDir).isExpo, true);
+
+    const inYes = new PassThrough();
+    const outYes = new PassThrough();
+    const pYes = promptYesNo('Run prebuild?', { input: inYes, output: outYes });
+    inYes.write('\n');
+    assert.equal(await pYes, true);
+    inYes.end();
+
+    const inNo = new PassThrough();
+    const outNo = new PassThrough();
+    const pNo = promptYesNo('Run prebuild?', { input: inNo, output: outNo });
+    inNo.write('n\n');
+    assert.equal(await pNo, false);
+    inNo.end();
   });
 });

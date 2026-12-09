@@ -103,11 +103,13 @@ npx rn-apk-publish
 ### What it does
 1. Checks `~/.apk-dist.json` for `serverUrl` and `token`. If missing, prompts you to enter both and saves them (`0600` permissions).
 2. Verifies the token against the server before starting Gradle.
-3. Runs `npx rn-release-apk` to build the release APK (`./gradlew assembleRelease`) and rename it using your `package.json` `name`.
-4. Uploads the APK to `POST /api/apks/upload` with `projectName` taken from `package.json`'s `name` key, `version`, and optional release notes, then prints the shareable client download link.
+3. Checks `package.json` for `expo`: if it's an Expo project and `android/` does not exist yet, asks whether to run `npx expo prebuild --platform android --clean` first before continuing.
+4. Runs `npx rn-release-apk` to build the release APK (`./gradlew assembleRelease`) and rename it using your `package.json` `name`.
+5. Uploads the APK to `POST /api/apks/upload` with `projectName` taken from `package.json`'s `name` key, `version`, and optional release notes, then prints the shareable client download link.
 
 ### Useful flags
 - `npx rn-apk-publish --configure` — Update `~/.apk-dist.json` server URL or token
+- `npx rn-apk-publish --prebuild` — Auto-confirm `npx expo prebuild --platform android --clean` if `android/` is missing
 - `npx rn-apk-publish --skip-build` — Upload the latest already-built release APK without re-running Gradle
 - `npx rn-apk-publish --apk ./path/to/app.apk` — Rename & upload a specific APK file
 - `npx rn-apk-publish -m "Fixed checkout crash"` — Attach release notes

@@ -17,6 +17,7 @@ On first run, if `~/.apk-dist.json` does not exist, it prompts for:
 ### Options
 
 - `--configure`, `--config` — Set or update `~/.apk-dist.json`
+- `--prebuild` — Automatically run `npx expo prebuild --platform android --clean` if `expo` is detected and `android/` is missing
 - `--skip-build` — Skip `npx rn-release-apk` and upload the most recent release APK
 - `--apk <path>` — Upload a specific `.apk` file (renamed copy using `package.json` `name`)
 - `-m, --notes <text>` — Attach release notes
