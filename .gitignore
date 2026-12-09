@@ -1,0 +1,14 @@
+node_modules/
+dist/
+data/
+*.sqlite*
+.env
+.env.*
+!.env.example
+.expo/
+android/
+ios/
+*.jks
+*.keystore
+*.apk
+.DS_Store

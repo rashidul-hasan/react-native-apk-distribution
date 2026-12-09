@@ -1,0 +1,14 @@
+{
+  "name": "apk-distribution",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted React Native APK distribution server, npx build & upload CLI, and Expo Android companion app.",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "build:server": "npm --prefix server run build",
+    "start:server": "npm --prefix server run start",
+    "test:server": "npm --prefix server test",
+    "test:cli": "npm --prefix cli test",
+    "dev:mobile": "npm --prefix mobile run start"
+  }
+}
