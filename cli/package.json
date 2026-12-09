@@ -1,10 +1,10 @@
 {
   "name": "rn-apk-publish",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Build a React Native release APK using rn-release-apk, rename by package.json name, and upload to your APK Distribution Server.",
   "type": "module",
   "bin": {
-    "rn-apk-publish": "./bin/rn-apk-publish.js"
+    "rn-apk-publish": "bin/rn-apk-publish.js"
   },
   "files": [
     "bin/",
