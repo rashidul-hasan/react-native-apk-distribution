@@ -31,12 +31,58 @@ On first launch, the server creates an initial access token in SQLite (`server/d
 - `MAX_UPLOAD_MB` (default: `500`)
 - `ADMIN_PASSWORD` (optional — recommended if hosting on the public internet to protect the Web UI & token manager; CLI & mobile app still authenticate with access tokens)
 
-### Docker
+### Deploying with Docker
+
+A [Dockerfile](server/Dockerfile) and [docker-compose.yml](server/docker-compose.yml) are included in `server/`. All uploaded `.apk` files and the SQLite database (`apk-dist.sqlite`) are persisted in `/app/data`.
+
+#### Option A: Docker Compose (recommended)
+```bash
+cd server
+
+# Optional: create .env from .env.example (set ADMIN_PASSWORD for public deployments)
+cp .env.example .env
+
+docker compose up -d --build
+```
+
+Check logs to grab the auto-generated initial access token on first startup:
+```bash
+docker compose logs -f apk-dist
+```
+
+Update after pulling new changes:
+```bash
+cd server
+docker compose up -d --build
+```
+
+#### Option B: Plain `docker build` / `docker run`
 ```bash
 cd server
 docker build -t apk-dist-server .
-docker run -d -p 4000:4000 -v $(pwd)/data:/app/data apk-dist-server
+
+docker run -d \
+  --name apk-dist-server \
+  --restart unless-stopped \
+  -p 4000:4000 \
+  -v "$(pwd)/data:/app/data" \
+  -e MAX_UPLOAD_MB=500 \
+  -e ADMIN_PASSWORD="your-strong-password" \
+  apk-dist-server
 ```
+*(Omit `-e ADMIN_PASSWORD=...` if you are only running on a trusted local network and don't want a Web UI password prompt.)*
+
+Check logs for the initial token:
+```bash
+docker logs apk-dist-server
+```
+
+#### Hosting on a public domain (HTTPS + Reverse Proxy)
+When deploying on a VPS behind Nginx or Caddy:
+- Set `ADMIN_PASSWORD` so the Web UI and Access Token Manager require login.
+- Forward `Host` and `X-Forwarded-Proto` headers (`trust proxy` is enabled on the server so share links use `https://`).
+- Increase the proxy upload body size limit (e.g. `client_max_body_size 500M;` in Nginx) so large release APKs don't hit `413 Request Entity Too Large`.
+- In the Web UI **Connect Mobile App** modal, enter your public `https://apks.yourdomain.com` URL (if not already auto-detected from the browser origin) before scanning the QR code on your phone.
 
 ---
 
