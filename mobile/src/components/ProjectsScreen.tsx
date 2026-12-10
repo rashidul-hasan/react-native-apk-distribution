@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -11,11 +11,16 @@ import {
   View,
 } from 'react-native';
 import {
+  type ActiveDownloadHandle,
   type ApkItem,
-  downloadAndInstallApk,
+  clearCachedApks,
+  deleteServerApk,
+  DownloadCancelledError,
   fetchProjects,
+  getCachedApksSizeBytes,
   openUnknownSourcesSettings,
   type ProjectGroup,
+  startApkDownloadAndInstall,
 } from '../api';
 import type { ServerConnection } from '../storage';
 
@@ -44,6 +49,14 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [cachedBytes, setCachedBytes] = useState(0);
+
+  const activeDownloadRef = useRef<ActiveDownloadHandle | null>(null);
+
+  const refreshCacheSize = useCallback(() => {
+    setCachedBytes(getCachedApksSizeBytes());
+  }, []);
 
   const loadProjects = useCallback(
     async (query?: string, isRefresh = false) => {
@@ -58,25 +71,35 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
       } finally {
         setLoading(false);
         setRefreshing(false);
+        refreshCacheSize();
       }
     },
-    [connection]
+    [connection, refreshCacheSize]
   );
 
   useEffect(() => {
     void loadProjects();
+    return () => {
+      activeDownloadRef.current?.cancel();
+    };
   }, [loadProjects]);
 
   async function handleInstall(apk: ApkItem) {
-    if (downloadingId) return;
+    if (downloadingId || deletingId) return;
     setDownloadingId(apk.id);
     setDownloadProgress(0);
 
+    const handle = startApkDownloadAndInstall(connection, apk, (fraction) => {
+      setDownloadProgress(fraction);
+    });
+    activeDownloadRef.current = handle;
+
     try {
-      await downloadAndInstallApk(connection, apk, (fraction) => {
-        setDownloadProgress(fraction);
-      });
+      await handle.promise;
     } catch (err) {
+      if (err instanceof DownloadCancelledError) {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Download or install failed.';
       Alert.alert('Install APK', message, [
         { text: 'OK', style: 'cancel' },
@@ -88,15 +111,70 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
         },
       ]);
     } finally {
+      if (activeDownloadRef.current === handle) {
+        activeDownloadRef.current = null;
+      }
       setDownloadingId(null);
       setDownloadProgress(0);
+      refreshCacheSize();
     }
+  }
+
+  function handleCancelDownload() {
+    activeDownloadRef.current?.cancel();
+    activeDownloadRef.current = null;
+    setDownloadingId(null);
+    setDownloadProgress(0);
+    refreshCacheSize();
+  }
+
+  function confirmDeleteApk(apk: ApkItem) {
+    if (downloadingId || deletingId) return;
+    Alert.alert(
+      'Delete APK',
+      `Delete "${apk.filename}" from the server and remove any downloaded copy on this phone?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setDeletingId(apk.id);
+              setError(null);
+              try {
+                await deleteServerApk(connection, apk.id, apk.filename);
+                await loadProjects(search, true);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Failed to delete APK');
+              } finally {
+                setDeletingId(null);
+                refreshCacheSize();
+              }
+            })();
+          },
+        },
+      ]
+    );
+  }
+
+  function handleClearCache() {
+    if (downloadingId) return;
+    clearCachedApks();
+    refreshCacheSize();
   }
 
   function confirmDisconnect() {
     Alert.alert('Disconnect Server', 'Remove saved server connection and scan a new QR code?', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Disconnect', style: 'destructive', onPress: onDisconnect },
+      {
+        text: 'Disconnect',
+        style: 'destructive',
+        onPress: () => {
+          activeDownloadRef.current?.cancel();
+          onDisconnect();
+        },
+      },
     ]);
   }
 
@@ -131,6 +209,21 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
           <Text style={styles.searchBtnText}>Search</Text>
         </Pressable>
       </View>
+
+      {cachedBytes > 0 && (
+        <View style={styles.cacheBanner}>
+          <Text style={styles.cacheText}>
+            Downloaded cache: {formatBytes(cachedBytes)}
+          </Text>
+          <Pressable
+            style={styles.clearCacheBtn}
+            disabled={Boolean(downloadingId)}
+            onPress={handleClearCache}
+          >
+            <Text style={styles.clearCacheBtnText}>Clear Cache</Text>
+          </Pressable>
+        </View>
+      )}
 
       <ScrollView
         contentContainerStyle={styles.listContent}
@@ -188,6 +281,7 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
                 {!isCollapsed &&
                   project.apks.map((apk) => {
                     const isDownloading = downloadingId === apk.id;
+                    const isDeleting = deletingId === apk.id;
                     const pct = Math.round(downloadProgress * 100);
                     return (
                       <View key={apk.id} style={styles.apkRow}>
@@ -198,17 +292,45 @@ export function ProjectsScreen({ connection, onRescan, onDisconnect }: Props) {
                         </Text>
                         {apk.notes ? <Text style={styles.apkNotes}>{apk.notes}</Text> : null}
 
-                        <Pressable
-                          style={[styles.installBtn, isDownloading && styles.installBtnActive]}
-                          disabled={Boolean(downloadingId)}
-                          onPress={() => void handleInstall(apk)}
-                        >
-                          <Text style={styles.installBtnText}>
-                            {isDownloading
-                              ? `Downloading ${pct}%…`
-                              : 'Download & Install'}
-                          </Text>
-                        </Pressable>
+                        <View style={styles.apkActionsRow}>
+                          <Pressable
+                            style={[
+                              styles.installBtn,
+                              isDownloading && styles.installBtnActive,
+                              (Boolean(downloadingId) || Boolean(deletingId)) &&
+                                !isDownloading &&
+                                styles.btnDisabled,
+                            ]}
+                            disabled={Boolean(downloadingId) || Boolean(deletingId)}
+                            onPress={() => void handleInstall(apk)}
+                          >
+                            <Text style={styles.installBtnText}>
+                              {isDownloading
+                                ? `Downloading ${pct}%…`
+                                : isDeleting
+                                  ? 'Deleting…'
+                                  : 'Download & Install'}
+                            </Text>
+                          </Pressable>
+
+                          {isDownloading ? (
+                            <Pressable style={styles.cancelBtn} onPress={handleCancelDownload}>
+                              <Text style={styles.cancelBtnText}>Cancel</Text>
+                            </Pressable>
+                          ) : (
+                            <Pressable
+                              style={[
+                                styles.deleteBtn,
+                                (Boolean(downloadingId) || Boolean(deletingId)) &&
+                                  styles.btnDisabled,
+                              ]}
+                              disabled={Boolean(downloadingId) || Boolean(deletingId)}
+                              onPress={() => confirmDeleteApk(apk)}
+                            >
+                              <Text style={styles.deleteBtnText}>Delete</Text>
+                            </Pressable>
+                          )}
+                        </View>
 
                         {isDownloading && (
                           <View style={styles.progressTrack}>
@@ -307,6 +429,36 @@ const styles = StyleSheet.create({
     color: '#f8fafc',
     fontWeight: '600',
     fontSize: 13,
+  },
+  cacheBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginHorizontal: 14,
+    marginTop: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: '#111827',
+    borderWidth: 1,
+    borderColor: '#263244',
+    borderRadius: 10,
+  },
+  cacheText: {
+    color: '#94a3b8',
+    fontSize: 12,
+  },
+  clearCacheBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  clearCacheBtnText: {
+    color: '#e2e8f0',
+    fontSize: 12,
+    fontWeight: '600',
   },
   listContent: {
     padding: 14,
@@ -411,8 +563,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 2,
   },
-  installBtn: {
+  apkActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     marginTop: 6,
+  },
+  installBtn: {
+    flex: 1,
     backgroundColor: '#10b981',
     borderRadius: 10,
     paddingVertical: 11,
@@ -421,9 +579,40 @@ const styles = StyleSheet.create({
   installBtnActive: {
     backgroundColor: '#059669',
   },
+  btnDisabled: {
+    opacity: 0.5,
+  },
   installBtnText: {
     color: '#022c22',
     fontSize: 14,
+    fontWeight: '700',
+  },
+  cancelBtn: {
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  cancelBtnText: {
+    color: '#fcd34d',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  deleteBtn: {
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.35)',
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  deleteBtnText: {
+    color: '#fca5a5',
+    fontSize: 13,
     fontWeight: '700',
   },
   progressTrack: {
