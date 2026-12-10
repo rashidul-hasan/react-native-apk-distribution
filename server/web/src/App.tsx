@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -20,6 +21,7 @@ import {
 import {
   type AccessToken,
   api,
+  type ApkItem,
   type ProjectGroup,
   type QrResponse,
   type ServerInfo,
@@ -67,6 +69,10 @@ export function App() {
   const [qrData, setQrData] = useState<QrResponse | null>(null);
   const [qrError, setQrError] = useState<string | null>(null);
 
+  // Share Link Modal state
+  const [shareApk, setShareApk] = useState<ApkItem | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+
   const showToast = useCallback((message: string) => {
     setToast(message);
     setTimeout(() => {
@@ -75,9 +81,39 @@ export function App() {
   }, []);
 
   const copyText = useCallback(
-    async (text: string, label: string) => {
-      await navigator.clipboard.writeText(text);
-      showToast(`${label} copied`);
+    async (text: string, label: string): Promise<boolean> => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast(`${label} copied`);
+          return true;
+        }
+      } catch {
+        // Fallback below for non-HTTPS origins (e.g. http://<vps-ip>:4000)
+      }
+
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        textarea.setSelectionRange(0, text.length);
+        const copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (copied) {
+          showToast(`${label} copied`);
+          return true;
+        }
+      } catch {
+        // Ignore and fall back to manual copy prompt
+      }
+
+      showToast(`Select and copy the ${label.toLowerCase()} manually`);
+      return false;
     },
     [showToast]
   );
@@ -409,7 +445,10 @@ export function App() {
                               <button
                                 type="button"
                                 className="btn btn-sm"
-                                onClick={() => copyText(apk.shareUrl, 'Client share link')}
+                                onClick={() => {
+                                  setShareCopied(false);
+                                  setShareApk(apk);
+                                }}
                               >
                                 <Share2 size={14} />
                                 Share Link
@@ -605,6 +644,64 @@ export function App() {
 
             <div style={{ fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
               Once connected, your phone stays paired — no manual token entry needed.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {shareApk && (
+        <div className="modal-backdrop" onClick={() => setShareApk(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Client Share Link</h2>
+              <button type="button" className="btn btn-sm" onClick={() => setShareApk(null)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>
+              {shareApk.projectName}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 14, wordBreak: 'break-all' }}>
+              {shareApk.filename}
+              {shareApk.version ? ` · v${shareApk.version}` : ''}
+            </div>
+
+            <label style={{ display: 'block', fontSize: 13, color: 'var(--muted)', marginBottom: 14 }}>
+              Direct Download Page URL
+              <input
+                readOnly
+                className="input mono"
+                style={{ marginTop: 6, fontSize: 13 }}
+                value={`${window.location.origin}${shareApk.sharePath}`}
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.currentTarget.select()}
+              />
+            </label>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={async () => {
+                  const url = `${window.location.origin}${shareApk.sharePath}`;
+                  const ok = await copyText(url, 'Client share link');
+                  if (ok) setShareCopied(true);
+                }}
+              >
+                {shareCopied ? <Check size={16} /> : <Copy size={16} />}
+                {shareCopied ? 'Copied!' : 'Copy Link'}
+              </button>
+              <a
+                className="btn"
+                href={shareApk.sharePath}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <ExternalLink size={16} />
+                Open Page
+              </a>
             </div>
           </div>
         </div>
