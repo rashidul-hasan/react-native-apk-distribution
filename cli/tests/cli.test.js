@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -11,6 +12,8 @@ import {
   parseArgs,
   promptYesNo,
   readProjectPackageJson,
+  renderProgressBar,
+  uploadApk,
 } from '../src/index.js';
 
 describe('rn-apk-publish CLI helpers', () => {
@@ -122,5 +125,70 @@ describe('rn-apk-publish CLI helpers', () => {
     inNo.write('n\n');
     assert.equal(await pNo, false);
     inNo.end();
+  });
+
+  it('renders progress bar and streams multipart APK upload with progress callbacks', async () => {
+    assert.equal(renderProgressBar(0, 10), '░░░░░░░░░░');
+    assert.equal(renderProgressBar(50, 10), '█████░░░░░');
+    assert.equal(renderProgressBar(100, 10), '██████████');
+
+    const apkFile = path.join(tmpDir, 'sample-20261210.apk');
+    const payloadBytes = Buffer.alloc(160 * 1024, 'A');
+    fs.writeFileSync(apkFile, payloadBytes);
+
+    let receivedBody = Buffer.alloc(0);
+    let authHeader = '';
+    let contentType = '';
+    let contentLength = '';
+
+    const server = http.createServer((req, res) => {
+      authHeader = req.headers.authorization || '';
+      contentType = req.headers['content-type'] || '';
+      contentLength = req.headers['content-length'] || '';
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        receivedBody = Buffer.concat(chunks);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            apk: {
+              projectName: 'sample-app',
+              filename: 'sample-20261210.apk',
+              shareUrl: 'http://127.0.0.1/s/abc',
+            },
+          })
+        );
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const progressEvents = [];
+      const uploaded = await uploadApk({
+        serverUrl: url,
+        token: 'apkd_progress_test',
+        apkPath: apkFile,
+        projectName: 'sample-app',
+        version: '1.2.3',
+        notes: 'Release notes',
+        onProgress: (ev) => progressEvents.push(ev),
+      });
+
+      assert.equal(uploaded.projectName, 'sample-app');
+      assert.equal(authHeader, 'Bearer apkd_progress_test');
+      assert.ok(contentType.startsWith('multipart/form-data; boundary='));
+      assert.equal(Number(contentLength), receivedBody.length);
+      assert.ok(receivedBody.includes(payloadBytes));
+      assert.ok(progressEvents.length >= 2);
+      assert.equal(progressEvents[0].percent, 0);
+      assert.equal(progressEvents.at(-1).percent, 100);
+      assert.equal(progressEvents.at(-1).sentBytes, payloadBytes.length);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

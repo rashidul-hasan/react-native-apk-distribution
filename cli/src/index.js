@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -126,6 +127,67 @@ export async function verifyServerConfig(serverUrl, token) {
   return res.json();
 }
 
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export function renderProgressBar(percent, width = 20) {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const filled = Math.round((clamped / 100) * width);
+  return `${'█'.repeat(filled)}${'░'.repeat(width - filled)}`;
+}
+
+function createSpinner(initialText, stream = process.stdout) {
+  let text = initialText;
+  let frameIndex = 0;
+  let timer = null;
+  const isTTY = Boolean(stream.isTTY);
+
+  function render() {
+    const frame = c.cyan(SPINNER_FRAMES[frameIndex % SPINNER_FRAMES.length]);
+    frameIndex += 1;
+    stream.write(`\r\x1b[K  ${frame} ${text}`);
+  }
+
+  if (isTTY) {
+    render();
+    timer = setInterval(render, 80);
+  } else {
+    stream.write(`  › ${text}\n`);
+  }
+
+  return {
+    update(nextText) {
+      text = nextText;
+      if (isTTY) render();
+    },
+    succeed(finalText) {
+      if (timer) clearInterval(timer);
+      if (isTTY) {
+        stream.write(`\r\x1b[K  ${c.green('✔')} ${finalText}\n`);
+      } else {
+        stream.write(`  ✔ ${finalText}\n`);
+      }
+    },
+    fail(finalText) {
+      if (timer) clearInterval(timer);
+      if (isTTY) {
+        stream.write(`\r\x1b[K  ${c.red('✖')} ${finalText}\n`);
+      } else {
+        stream.write(`  ✖ ${finalText}\n`);
+      }
+    },
+    stop() {
+      if (timer) clearInterval(timer);
+      if (isTTY) {
+        stream.write('\r\x1b[K');
+      }
+    },
+  };
+}
+
+function sanitizeHeaderValue(value) {
+  return String(value).replace(/[\r\n"]/g, '_');
+}
+
 export async function uploadApk({
   serverUrl,
   token,
@@ -133,22 +195,78 @@ export async function uploadApk({
   projectName,
   version,
   notes,
+  onProgress,
 }) {
   const filename = path.basename(apkPath);
-  const bytes = fs.readFileSync(apkPath);
-  const form = new FormData();
-  form.append('projectName', projectName);
-  if (version) form.append('version', version);
-  if (notes) form.append('notes', notes);
-  form.append('filename', filename);
-  form.append('apk', new Blob([bytes], { type: 'application/vnd.android.package-archive' }), filename);
+  const fileSize = fs.statSync(apkPath).size;
+  const boundary = `----ApkDistBoundary${crypto.randomBytes(12).toString('hex')}`;
+
+  const fields = [['projectName', projectName]];
+  if (version) fields.push(['version', version]);
+  if (notes) fields.push(['notes', notes]);
+  fields.push(['filename', filename]);
+
+  const textParts = fields
+    .map(
+      ([key, value]) =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeHeaderValue(
+          key
+        )}"\r\n\r\n${value}\r\n`
+    )
+    .join('');
+
+  const fileHeader =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="apk"; filename="${sanitizeHeaderValue(filename)}"\r\n` +
+    `Content-Type: application/vnd.android.package-archive\r\n\r\n`;
+
+  const preamble = Buffer.from(textParts + fileHeader, 'utf8');
+  const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  const totalContentLength = preamble.length + fileSize + epilogue.length;
+
+  let sentBytes = 0;
+  let lastPercent = -1;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        controller.enqueue(preamble);
+        onProgress?.({ sentBytes: 0, totalBytes: fileSize, percent: 0 });
+
+        const fileStream = fs.createReadStream(apkPath, { highWaterMark: 64 * 1024 });
+        for await (const chunk of fileStream) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          controller.enqueue(buf);
+          sentBytes += buf.length;
+          const percent =
+            fileSize > 0 ? Math.min(100, Math.round((sentBytes / fileSize) * 100)) : 100;
+          if (percent !== lastPercent || sentBytes === fileSize) {
+            lastPercent = percent;
+            onProgress?.({ sentBytes, totalBytes: fileSize, percent });
+          }
+        }
+
+        if (fileSize === 0 && lastPercent !== 100) {
+          onProgress?.({ sentBytes: 0, totalBytes: 0, percent: 100 });
+        }
+
+        controller.enqueue(epilogue);
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
 
   const res = await fetch(`${serverUrl}/api/apks/upload`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/form-data; boundary=${boundary}`,
+      'Content-Length': String(totalContentLength),
     },
-    body: form,
+    body: stream,
+    duplex: 'half',
   });
 
   const data = await res.json().catch(() => ({}));
@@ -241,10 +359,13 @@ export async function runCli(argv = process.argv.slice(2), cwd = process.cwd()) 
   );
   console.log(`  Server  : ${c.cyan(config.serverUrl)}\n`);
 
+  const verifySpinner = createSpinner(`Connecting to ${c.cyan(config.serverUrl)}...`);
   try {
     await verifyServerConfig(config.serverUrl, config.token);
+    verifySpinner.succeed(`Connected to ${c.cyan(config.serverUrl)}`);
+    console.log();
   } catch (err) {
-    console.error(`  ${c.red('✖')} Server/token check failed: ${err.message}`);
+    verifySpinner.fail(`Server/token check failed: ${err.message}`);
     console.error(`    Run ${c.bold('npx rn-apk-publish --configure')} to update your server URL or token.\n`);
     process.exitCode = 1;
     return;
@@ -324,20 +445,58 @@ export async function runCli(argv = process.argv.slice(2), cwd = process.cwd()) 
   }
 
   const stats = fs.statSync(apkPath);
-  console.log(
-    `\n  ${c.cyan('›')} Uploading ${c.bold(path.basename(apkPath))} (${formatBytes(stats.size)})...`
+  const apkFilename = path.basename(apkPath);
+  const uploadStart = Date.now();
+  console.log();
+
+  const isTTY = Boolean(process.stdout.isTTY);
+  let lastLoggedMilestone = -1;
+  const uploadSpinner = createSpinner(
+    `Uploading ${c.bold(apkFilename)}  ${c.gray(`[${renderProgressBar(0)}]   0%  0 B / ${formatBytes(stats.size)}`)}`
   );
 
-  const uploaded = await uploadApk({
-    serverUrl: config.serverUrl,
-    token: config.token,
-    apkPath,
-    projectName: pkg.name,
-    version: pkg.version,
-    notes: args.notes,
-  });
+  let uploaded;
+  try {
+    uploaded = await uploadApk({
+      serverUrl: config.serverUrl,
+      token: config.token,
+      apkPath,
+      projectName: pkg.name,
+      version: pkg.version,
+      notes: args.notes,
+      onProgress: ({ sentBytes, totalBytes, percent }) => {
+        const bar = renderProgressBar(percent);
+        const pctLabel = `${String(percent).padStart(3)}%`;
+        const sizeLabel = `${formatBytes(sentBytes)} / ${formatBytes(totalBytes)}`;
 
-  console.log(`\n  ${c.green('✔')} ${c.bold('Upload complete!')}`);
+        if (percent >= 100) {
+          uploadSpinner.update(
+            `Finalizing ${c.bold(apkFilename)}  ${c.green(`[${bar}]`)} ${c.bold(pctLabel)}  ${c.gray(sizeLabel)}`
+          );
+        } else {
+          uploadSpinner.update(
+            `Uploading ${c.bold(apkFilename)}  ${c.cyan(`[${bar}]`)} ${c.bold(pctLabel)}  ${c.gray(sizeLabel)}`
+          );
+        }
+
+        if (!isTTY) {
+          const milestone = Math.floor(percent / 25) * 25;
+          if (milestone > lastLoggedMilestone) {
+            lastLoggedMilestone = milestone;
+            console.log(`  › Upload progress: ${milestone}% (${sizeLabel})`);
+          }
+        }
+      },
+    });
+    const elapsedSec = ((Date.now() - uploadStart) / 1000).toFixed(1);
+    uploadSpinner.succeed(
+      `Uploaded ${c.bold(apkFilename)} (${formatBytes(stats.size)}) in ${elapsedSec}s`
+    );
+  } catch (err) {
+    uploadSpinner.fail(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+    throw err;
+  }
+
   console.log(`    Project    : ${c.cyan(uploaded.projectName)}`);
   console.log(`    APK        : ${c.green(uploaded.filename)}`);
   console.log(`    Share URL  : ${c.bold(uploaded.shareUrl)}`);
